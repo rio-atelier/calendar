@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>カレンダー 状態同期ツール（常設）</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@500;700&display=swap" rel="stylesheet">
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:"Zen Maru Gothic","Hiragino Maru Gothic ProN","Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif;background:linear-gradient(180deg,#FFFFFF 0%,#F3F7FD 100%);color:#53627F;min-height:100vh}
+  .wrap{max-width:640px;margin:0 auto;padding:24px 14px 60px}
+  h1{font-size:20px;margin:0 0 4px}
+  .sub{font-size:12px;color:#8995AA;margin:0 0 16px;line-height:1.7}
+  .card{background:#FEFBFF;border:1.5px solid #D5DBF5;border-radius:16px;padding:14px 16px;margin-bottom:14px}
+  .label{font-size:14px;font-weight:700;margin:0 0 8px}
+  .note{font-size:12px;color:#8995AA;line-height:1.8}
+  .err{font-size:13px;color:#A8556F;line-height:1.7;white-space:pre-wrap}
+  .ok{color:#3E7C4F;font-weight:700}
+  .bad{color:#A8556F;font-weight:700}
+  input[type=email],input[type=password]{width:100%;padding:11px 12px;border:1px solid #DFE6F2;border-radius:12px;font-family:inherit;font-size:16px;margin-bottom:10px;color:#53627F}
+  input[type=file]{font-family:inherit;font-size:13px;margin:4px 0 10px}
+  button{font-family:inherit;min-height:44px;padding:0 22px;border-radius:22px;background:linear-gradient(180deg,#CDDDF7 0%,#AEC6EF 42%,#91ACDF 100%);color:#fff;border:1px solid rgba(130,158,210,.6);font-weight:700;font-size:14px;cursor:pointer}
+  button:disabled{background:#DFE6F2;color:#93A1BC;cursor:default}
+  button.ghost{background:#fff;color:#3D4E78;border:1px solid #B9CBEA;min-height:36px;font-size:13px;padding:0 16px}
+  .hidden{display:none!important}
+  progress{width:100%;height:18px}
+  #log{font-size:12px;line-height:1.8;white-space:pre-wrap;word-break:break-all;max-height:300px;overflow:auto;background:#F3F7FD;border-radius:10px;padding:10px 12px}
+  .summary{font-size:16px;font-weight:700;line-height:1.9}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>カレンダー 状態同期ツール</h1>
+  <p class="sub">常設の同期用ページです（連携方式 (a)：セール調査・原神調査は現行スペース側で従来どおり実行され、ここではスペースの<strong>現在の状態そのまま</strong>を Webアプリへ全状態同期します）。<br>
+  同期は「受信した状態に一致させる」方式です：受信分を source_id で upsert し、受信に無い既存行は削除します。初回の移行投入も、このページで空の状態への全状態同期として行います。<br>
+  検証（共通9）: ファイルの内容を<strong>全件検証し、1件でも不正があれば一切書き込みません</strong>。原神予定が0件のファイルは異常として拒否します（全置換で既存を消さないため）。セール0件は形式が正しければ受理しますが、その旨を表示します。<br>
+  <strong>同期中は同じブラウザでアプリ本体や他のタブを開かないでください（セッションの競合防止）。</strong>このページは実行前にセッションの実効性を確認し、失効していたら実行を止めて再ログインを案内します。</p>
+
+  <!-- ログイン -->
+  <div class="card" id="viewAuth">
+    <p class="label">ログイン</p>
+    <p class="note">カレンダーアプリと同じアカウントでログインしてください。すでにアプリ側でログイン済みの場合、この画面は表示されません（セッションは家計簿方式の保存から復元されます）。</p>
+    <input type="email" id="authEmail" placeholder="メールアドレス" autocomplete="email">
+    <input type="password" id="authPass" placeholder="パスワード" autocomplete="current-password">
+    <button id="authSignIn" type="button">ログイン</button>
+    <p class="err" id="authMsg"></p>
+  </div>
+
+  <!-- 同期UI -->
+  <div class="card hidden" id="viewTool">
+    <p class="label">同期データの選択</p>
+    <p class="note">ログイン中: <span id="userInfo"></span> <button class="ghost" id="authSignOut" type="button">ログアウト</button></p>
+    <p class="note">セッション状態: <span id="sessionStatus">未確認</span></p>
+    <p class="note">「ログイン中」の表示は端末に残ったユーザー情報で出ることがあり、実際の認証が失効していても変わりません。実行前に必ず上のセッション状態が「有効」であることを確認してください。</p>
+    <p class="label" style="font-size:13px">スペースの状態JSON（{"sales":[...], "genshin_events":[...], "sales_last_refreshed_at": "..."} 形式）</p>
+    <input type="file" id="fileSync" accept=".json,application/json">
+    <p class="note" id="infoSync"></p>
+    <button id="btnStart" type="button" disabled>同期を開始する</button>
+    <p class="err" id="toolMsg"></p>
+  </div>
+
+  <!-- 進捗 -->
+  <div class="card hidden" id="viewProgress">
+    <p class="label">進捗</p>
+    <p class="note" id="progressText">待機中</p>
+    <progress id="progressBar" value="0" max="100"></progress>
+    <div id="log"></div>
+  </div>
+
+  <!-- 結果 -->
+  <div class="card hidden" id="viewResult">
+    <p class="label">結果</p>
+    <p class="summary" id="summaryArea"></p>
+    <div id="verifyArea"></div>
+    <p class="label" style="font-size:13px;margin-top:14px">エラー一覧（<span id="errCount">0</span>件）</p>
+    <p class="err" id="errList">なし</p>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+/* ============================================================
+   CONFIG — index.html と同一（家計簿・レシピと同一プロジェクト、publishable key は公開キー）
+   ============================================================ */
+const SUPABASE_URL = "https://hydseptrtohtsztgpyti.supabase.co";
+const SUPABASE_ANON_KEY = "sb_publishable_bXn_JSST8lKaN1lYHzzxWw_KxjJAFg1";
+const META_KEY = 'calendar_meta';
+const BATCH_SIZE = 50;
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+/* ============================================================
+   認証ストレージ — index.html / 家計簿・レシピから複製
+   （DB名 'ledger-app' / ストア 'kv'、セッションキーは既定のまま）
+   ============================================================ */
+const idbStore = {
+  db: null,
+  open(){ return new Promise((res, rej) => {
+    if(this.db) return res(this.db);
+    const rq = indexedDB.open('ledger-app', 1);
+    rq.onupgradeneeded = () => { rq.result.createObjectStore('kv'); };
+    rq.onsuccess = () => { this.db = rq.result; res(this.db); };
+    rq.onerror = () => rej(rq.error);
+  }); },
+  async getItem(key){
+    try{ const db = await this.open();
+      const v = await new Promise((res, rej) => { const rq = db.transaction('kv').objectStore('kv').get(key); rq.onsuccess = () => res(rq.result || null); rq.onerror = () => rej(rq.error); });
+      if(v != null) return v;
+    }catch(e){}
+    try{ return localStorage.getItem(key); }catch(e){ return null; }
+  },
+  async setItem(key, value){
+    try{ localStorage.setItem(key, value); }catch(e){}
+    try{ const db = await this.open();
+      await new Promise((res, rej) => { const rq = db.transaction('kv','readwrite').objectStore('kv').put(value, key); rq.onsuccess = () => res(); rq.onerror = () => rej(rq.error); });
+    }catch(e){}
+  },
+  async removeItem(key){
+    try{ localStorage.removeItem(key); }catch(e){}
+    try{ const db = await this.open();
+      await new Promise((res, rej) => { const rq = db.transaction('kv','readwrite').objectStore('kv').delete(key); rq.onsuccess = () => res(); rq.onerror = () => rej(rq.error); });
+    }catch(e){}
+  }
+};
+let sb = null, sbUser = null;
+if(window.supabase && SUPABASE_URL && SUPABASE_ANON_KEY){
+  sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth: { storage: idbStore, persistSession: true, autoRefreshToken: true } });
+}
+
+/*__PURE_BEGIN__*/
+/* ============================================================
+   同期データの検証と変換（純粋ロジック）
+   検証は共通9に従う: 全行を検証し、1件でも不正なら呼び出し側は
+   一切書き込まない。genshin_events 0件は異常として拒否する。
+   ============================================================ */
+const SYNC_SITES = ['Qoo10', '楽天', 'Amazon', 'GRL', 'SHEIN', 'AliExpress'];
+const SYNC_CATEGORIES = ['wish', 'event', 'battlepass', 'abyss', 'theater', 'stygian', 'version', 'other'];
+/* 表示用ラベル（現行スペースの GENSHIN_CATEGORIES と同じ） */
+const SYNC_CATEGORY_LABEL = { wish: '祈願', event: 'イベント', battlepass: '紀行', abyss: '深境螺旋', theater: '幻想シアター', stygian: '幽境の激戦', version: 'バージョン', other: 'その他' };
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidYmd(v){
+  if(typeof v !== 'string' || !DATE_RE.test(v)) return false;
+  const p = v.split('-').map(Number);
+  const dt = new Date(Date.UTC(p[0], p[1] - 1, p[2]));
+  return dt.getUTCFullYear() === p[0] && dt.getUTCMonth() === p[1] - 1 && dt.getUTCDate() === p[2];
+}
+function isValidTimestamp(v){
+  return typeof v === 'string' && v.length > 0 && !Number.isNaN(new Date(v).getTime());
+}
+function isValidSourceId(v){
+  return typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v) && v > 0;
+}
+function checkCommon(row, label, errs){
+  if(!row || typeof row !== 'object' || Array.isArray(row)){ errs.push(label + ': 行がオブジェクトではありません'); return false; }
+  let ok = true;
+  if(!isValidSourceId(row.source_id)){ errs.push(label + ': source_id が正の整数ではありません'); ok = false; }
+  if(!isValidYmd(row.start_date)){ errs.push(label + ': start_date が yyyy-mm-dd 形式ではありません（' + String(row.start_date) + '）'); ok = false; }
+  if(!isValidYmd(row.end_date)){ errs.push(label + ': end_date が yyyy-mm-dd 形式ではありません（' + String(row.end_date) + '）'); ok = false; }
+  if(ok && row.end_date < row.start_date){ errs.push(label + ': end_date が start_date より前です'); ok = false; }
+  if(row.fetched_at != null && !isValidTimestamp(row.fetched_at)){ errs.push(label + ': fetched_at が日時文字列ではありません'); ok = false; }
+  return ok;
+}
+function validateSyncData(data){
+  const errs = [];
+  if(!data || typeof data !== 'object' || Array.isArray(data)){
+    return { errors: ['JSON全体がオブジェクトではありません'], sales: [], genshin: [], salesRefreshedAt: null };
+  }
+  if(!Array.isArray(data.sales)) errs.push('sales が配列ではありません');
+  if(!Array.isArray(data.genshin_events)) errs.push('genshin_events が配列ではありません');
+  if(errs.length) return { errors: errs, sales: [], genshin: [], salesRefreshedAt: null };
+
+  if(data.genshin_events.length === 0){
+    errs.push('genshin_events が0件です。全置換で既存の原神予定を消してしまうため、このファイルでは同期しません');
+  }
+  let salesRefreshedAt = null;
+  if(data.sales_last_refreshed_at != null){
+    if(isValidTimestamp(data.sales_last_refreshed_at)) salesRefreshedAt = data.sales_last_refreshed_at;
+    else errs.push('sales_last_refreshed_at が日時文字列ではありません');
+  }
+
+  const sales = [];
+  const seenSales = new Set();
+  data.sales.forEach((row, i) => {
+    const label = 'sales ' + (i + 1) + '行目';
+    if(!checkCommon(row, label, errs)) return;
+    let ok = true;
+    if(!SYNC_SITES.includes(row.site)){ errs.push(label + ': site が6サイトのいずれでもありません（' + String(row.site) + '）'); ok = false; }
+    if(typeof row.name !== 'string' || row.name.length === 0){ errs.push(label + ': name が空です'); ok = false; }
+    if(row.note != null && typeof row.note !== 'string'){ errs.push(label + ': note が文字列ではありません'); ok = false; }
+    if(row.source_url != null && typeof row.source_url !== 'string'){ errs.push(label + ': source_url が文字列ではありません'); ok = false; }
+    if(seenSales.has(row.source_id)){ errs.push(label + ': source_id がファイル内で重複しています（' + row.source_id + '）'); ok = false; }
+    if(!ok) return;
+    seenSales.add(row.source_id);
+    const out = {
+      source_id: row.source_id,
+      site: row.site,
+      name: row.name,
+      start_date: row.start_date,
+      end_date: row.end_date,
+      note: row.note != null ? row.note : null,
+      source_url: row.source_url != null ? row.source_url : null
+    };
+    if(row.fetched_at != null) out.fetched_at = row.fetched_at;
+    sales.push(out);
+  });
+
+  const genshin = [];
+  const seenGenshin = new Set();
+  data.genshin_events.forEach((row, i) => {
+    const label = 'genshin_events ' + (i + 1) + '行目';
+    if(!checkCommon(row, label, errs)) return;
+    let ok = true;
+    if(!SYNC_CATEGORIES.includes(row.category)){ errs.push(label + ': category が8種のいずれでもありません（' + String(row.category) + '）'); ok = false; }
+    if(typeof row.title !== 'string' || row.title.length === 0){ errs.push(label + ': title が空です'); ok = false; }
+    if(row.detail != null && typeof row.detail !== 'string'){ errs.push(label + ': detail が文字列ではありません'); ok = false; }
+    if(typeof row.source_name !== 'string' || row.source_name.length === 0){ errs.push(label + ': source_name が空です'); ok = false; }
+    if(typeof row.source_url !== 'string' || row.source_url.length === 0){ errs.push(label + ': source_url が空です'); ok = false; }
+    if(seenGenshin.has(row.source_id)){ errs.push(label + ': source_id がファイル内で重複しています（' + row.source_id + '）'); ok = false; }
+    if(!ok) return;
+    seenGenshin.add(row.source_id);
+    const out = {
+      source_id: row.source_id,
+      category: row.category,
+      title: row.title,
+      detail: row.detail != null ? row.detail : '',
+      start_date: row.start_date,
+      end_date: row.end_date,
+      source_name: row.source_name,
+      source_url: row.source_url
+    };
+    if(row.fetched_at != null) out.fetched_at = row.fetched_at;
+    genshin.push(out);
+  });
+
+  return { errors: errs, sales: sales, genshin: genshin, salesRefreshedAt: salesRefreshedAt };
+}
+function distribution(rows, key, order, labels){
+  const counts = {};
+  rows.forEach(r => { counts[r[key]] = (counts[r[key]] || 0) + 1; });
+  return order.filter(k => counts[k]).map(k => ((labels && labels[k]) || k) + ' ' + counts[k] + '件').join('／');
+}
+/*__PURE_END__*/
+
+/* ============================================================
+   状態・ログ・エラー収集
+   ============================================================ */
+let syncData = null;      // パース済みJSON全体
+let syncChecked = null;   // 検証結果（errors が空の時だけ同期可能）
+const errors = [];
+function log(msg){
+  const el = $('log');
+  el.textContent += (el.textContent ? '\n' : '') + msg;
+  el.scrollTop = el.scrollHeight;
+}
+function addError(msg){ errors.push(msg); log('エラー: ' + msg); }
+function setProgress(done, total, label){
+  $('progressText').textContent = label + ' — ' + done + ' / ' + total;
+  $('progressBar').value = total > 0 ? Math.round(done / total * 100) : 0;
+}
+function refreshStartEnabled(){
+  $('btnStart').disabled = !(sbUser && syncChecked && syncChecked.errors.length === 0);
+}
+
+/* ============================================================
+   セッションの実効性チェック（採用窓口 sync と同方針）
+   ============================================================ */
+function setSessionStatus(text, ok){
+  const el = $('sessionStatus');
+  if(!el) return;
+  el.textContent = text;
+  el.className = ok === true ? 'ok' : (ok === false ? 'bad' : '');
+}
+async function checkSession(){
+  if(!sb){ setSessionStatus('無効（接続が初期化されていません）', false); return false; }
+  setSessionStatus('確認中…', null);
+  try{
+    const r = await sb.auth.getUser();
+    if(r.error || !r.data || !r.data.user){
+      sbUser = null;
+      setSessionStatus('失効しています — 再ログインしてください', false);
+      log('セッション確認: 失効しています' + (r.error ? '（' + r.error.message + '）' : ''));
+      showAuth();
+      $('authMsg').textContent = 'セッションが失効しています。再ログインしてください。';
+      refreshStartEnabled();
+      return false;
+    }
+    sbUser = r.data.user;
+    $('userInfo').textContent = sbUser.email || sbUser.id;
+    setSessionStatus('有効（' + (sbUser.email || sbUser.id) + '／' + new Date().toLocaleTimeString('ja-JP') + ' 確認）', true);
+    refreshStartEnabled();
+    return true;
+  }catch(err){
+    sbUser = null;
+    setSessionStatus('確認できませんでした（' + (err.message || err) + '）', false);
+    refreshStartEnabled();
+    return false;
+  }
+}
+
+/* ---------- ファイル読み込み＋検証 ---------- */
+$('fileSync').addEventListener('change', async e => {
+  syncData = null; syncChecked = null;
+  $('infoSync').textContent = ''; $('toolMsg').textContent = '';
+  const f = e.target.files[0]; if(!f) { refreshStartEnabled(); return; }
+  try{
+    const data = JSON.parse(await f.text());
+    syncData = data;
+    syncChecked = validateSyncData(data);
+    if(syncChecked.errors.length){
+      $('toolMsg').textContent = '検証で ' + syncChecked.errors.length + ' 件の問題が見つかりました。このファイルでは同期しません:\n' + syncChecked.errors.join('\n');
+    } else {
+      let msg = '読み込み・検証OK: セール ' + syncChecked.sales.length + '件／原神 ' + syncChecked.genshin.length + '件'
+        + '（セール内訳: ' + (distribution(syncChecked.sales, 'site', SYNC_SITES) || 'なし')
+        + '／原神内訳: ' + distribution(syncChecked.genshin, 'category', SYNC_CATEGORIES, SYNC_CATEGORY_LABEL) + '）';
+      if(syncChecked.sales.length === 0){
+        msg += '\n注意: セールが0件です。同期すると Webアプリ側のセールも0件になります（形式は正しいため受理します）。';
+      }
+      if(syncChecked.salesRefreshedAt) msg += '\nセール最終更新: ' + syncChecked.salesRefreshedAt;
+      $('infoSync').textContent = msg;
+    }
+  }catch(err){ $('toolMsg').textContent = 'JSONの読み込みに失敗しました: ' + (err.message || err); }
+  refreshStartEnabled();
+});
+
+/* ============================================================
+   全状態同期の反映
+   手順: (1) incoming を source_id で upsert → (2) incoming に無い
+   自分の既存行を delete → (3) settings の calendar_meta を upsert。
+   upsert を先に行うため、途中で失敗しても既存が空になることはない。
+   ============================================================ */
+async function fetchOwnRows(table){
+  let all = [];
+  for(let from = 0; ; from += 1000){
+    const r = await sb.from(table).select('source_id').range(from, from + 999);
+    if(r.error) throw new Error(table + ' の既存行取得に失敗: ' + r.error.message);
+    all = all.concat(r.data || []);
+    if(!r.data || r.data.length < 1000) break;
+  }
+  return all;
+}
+async function syncTable(table, incoming, userId, label, totalSteps, stepOffset){
+  const rows = incoming.map(r => Object.assign({ user_id: userId }, r));
+  let done = 0;
+  for(let start = 0; start < rows.length; start += BATCH_SIZE){
+    const batch = rows.slice(start, start + BATCH_SIZE);
+    const r = await sb.from(table).upsert(batch, { onConflict: 'user_id,source_id' });
+    if(r.error) throw new Error(label + ' の upsert に失敗: ' + r.error.message);
+    done += batch.length;
+    setProgress(stepOffset + done, totalSteps, '同期中（' + label + '）');
+    log(label + ' upsert: ' + done + ' / ' + rows.length);
+  }
+  /* incoming に無い既存行（source_id が null の行も含む）を削除して状態を一致させる */
+  const existing = await fetchOwnRows(table);
+  const keep = new Set(incoming.map(r => r.source_id));
+  const stale = existing.filter(r => r.source_id == null || !keep.has(r.source_id));
+  if(stale.length){
+    const staleIds = stale.filter(r => r.source_id != null).map(r => r.source_id);
+    for(let start = 0; start < staleIds.length; start += BATCH_SIZE){
+      const batch = staleIds.slice(start, start + BATCH_SIZE);
+      const r = await sb.from(table).delete().in('source_id', batch);
+      if(r.error) throw new Error(label + ' の不要行削除に失敗: ' + r.error.message);
+    }
+    if(stale.some(r => r.source_id == null)){
+      const r = await sb.from(table).delete().is('source_id', null);
+      if(r.error) throw new Error(label + ' の不要行削除に失敗: ' + r.error.message);
+    }
+    log(label + ': 受信に無い既存行 ' + stale.length + '件を削除しました');
+  } else {
+    log(label + ': 削除する既存行はありません');
+  }
+  return { upserted: rows.length, deleted: stale.length };
+}
+async function readDbState(){
+  const rs = await sb.from('calendar_sales').select('site');
+  if(rs.error) throw new Error('反映後のセール読み取りに失敗: ' + rs.error.message);
+  const rg = await sb.from('calendar_genshin_events').select('category');
+  if(rg.error) throw new Error('反映後の原神読み取りに失敗: ' + rg.error.message);
+  return { sales: rs.data || [], genshin: rg.data || [] };
+}
+
+$('btnStart').onclick = async () => {
+  if(!sbUser || !syncChecked || syncChecked.errors.length) return;
+  $('btnStart').disabled = true;
+  // 押下直前にサーバー確認：失効していたら同期を開始しない
+  if(!(await checkSession())){
+    $('toolMsg').textContent = 'セッションが失効しています。同期は開始しませんでした。再ログインしてください。';
+    refreshStartEnabled();
+    return;
+  }
+  $('toolMsg').textContent = '';
+  errors.length = 0;
+  $('viewProgress').classList.remove('hidden');
+  $('viewResult').classList.add('hidden');
+  $('log').textContent = '';
+  const totalSteps = syncChecked.sales.length + syncChecked.genshin.length;
+  try{
+    log('全状態同期を開始します（セール ' + syncChecked.sales.length + '件／原神 ' + syncChecked.genshin.length + '件）');
+    const sRes = await syncTable('calendar_sales', syncChecked.sales, sbUser.id, 'セール', totalSteps, 0);
+    const gRes = await syncTable('calendar_genshin_events', syncChecked.genshin, sbUser.id, '原神', totalSteps, syncChecked.sales.length);
+    /* 更新メタ（セール最終更新時刻）を settings 専用キーへ */
+    const meta = await sb.from('settings').upsert(
+      { user_id: sbUser.id, key: META_KEY, value: { sales_refreshed_at: syncChecked.salesRefreshedAt } },
+      { onConflict: 'user_id,key' }
+    );
+    if(meta.error) throw new Error('更新メタ（calendar_meta）の保存に失敗: ' + meta.error.message);
+    log('更新メタを保存しました（sales_refreshed_at: ' + (syncChecked.salesRefreshedAt || 'なし') + '）');
+    /* 反映後の実測と受信を照合 */
+    const db = await readDbState();
+    const salesMatch = db.sales.length === syncChecked.sales.length;
+    const genshinMatch = db.genshin.length === syncChecked.genshin.length;
+    $('summaryArea').textContent =
+      '受信 セール ' + syncChecked.sales.length + '件／原神 ' + syncChecked.genshin.length + '件 → '
+      + '反映後 セール ' + db.sales.length + '件／原神 ' + db.genshin.length + '件'
+      + '（件数照合: ' + ((salesMatch && genshinMatch) ? '一致' : '不一致 — 下の内訳を確認してください') + '）';
+    $('verifyArea').innerHTML =
+      '<p class="note">セール内訳（反映後）: ' + esc(distribution(db.sales, 'site', SYNC_SITES) || 'なし') + '<br>'
+      + 'セール内訳（受信）: ' + esc(distribution(syncChecked.sales, 'site', SYNC_SITES) || 'なし') + '<br>'
+      + '原神内訳（反映後）: ' + esc(distribution(db.genshin, 'category', SYNC_CATEGORIES, SYNC_CATEGORY_LABEL) || 'なし') + '<br>'
+      + '原神内訳（受信）: ' + esc(distribution(syncChecked.genshin, 'category', SYNC_CATEGORIES, SYNC_CATEGORY_LABEL) || 'なし') + '<br>'
+      + '削除した既存行: セール ' + sRes.deleted + '件／原神 ' + gRes.deleted + '件</p>';
+    if(!salesMatch || !genshinMatch) addError('反映後の件数が受信と一致しません。再度同期しても安全です（冪等）。');
+    log('完了。結果の欄を確認してください。');
+  }catch(err){
+    addError('同期処理が中断しました: ' + (err.message || err));
+    $('summaryArea').textContent = '同期が中断しました。エラー一覧を確認してください（再実行しても安全です）。';
+    $('verifyArea').innerHTML = '';
+  }finally{
+    $('errCount').textContent = errors.length;
+    $('errList').textContent = errors.length ? errors.join('\n') : 'なし';
+    $('viewResult').classList.remove('hidden');
+    refreshStartEnabled();
+  }
+};
+
+/* ============================================================
+   認証（index.html と同じ流れ：セッションがあればそのまま使う）
+   ============================================================ */
+function showTool(){
+  $('viewAuth').classList.add('hidden');
+  $('viewTool').classList.remove('hidden');
+  $('userInfo').textContent = sbUser ? (sbUser.email || sbUser.id) : '';
+  refreshStartEnabled();
+}
+function showAuth(){
+  $('viewAuth').classList.remove('hidden');
+  $('viewTool').classList.add('hidden');
+}
+async function initAuth(){
+  const sess = await sb.auth.getSession();
+  sbUser = sess.data.session ? sess.data.session.user : null;
+  sb.auth.onAuthStateChange((ev, session) => {
+    sbUser = session ? session.user : null;
+    if(ev === 'SIGNED_OUT'){ setSessionStatus('未ログイン', false); showAuth(); return; }
+    if(sbUser) showTool();
+  });
+  if(sbUser){
+    showTool();
+    await checkSession();
+  } else {
+    setSessionStatus('未ログイン', false);
+    showAuth();
+  }
+}
+if(sb){
+  $('authSignIn').onclick = async () => {
+    $('authMsg').textContent = '';
+    const r = await sb.auth.signInWithPassword({ email: $('authEmail').value.trim(), password: $('authPass').value });
+    if(r.error){ $('authMsg').textContent = 'ログインできませんでした: ' + r.error.message; return; }
+    sbUser = r.data.user;
+    showTool();
+    await checkSession();
+  };
+  $('authSignOut').onclick = async () => { await sb.auth.signOut(); sbUser = null; showAuth(); };
+  initAuth().catch(e => { showAuth(); $('authMsg').textContent = '初期化に失敗しました: ' + (e.message || e); });
+} else {
+  showAuth();
+  $('authMsg').textContent = '接続の初期化に失敗しました。通信環境を確認して、ページを開き直してください。';
+}
+</script>
+</body>
+</html>
